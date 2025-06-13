@@ -282,6 +282,14 @@ export class LicenseChecker extends EventEmitter {
     if (this.localPackages.has(`${packageName}@${version}`)) return;
 
     try {
+      if (versionSpec.startsWith("npm:") && versionSpec.includes("@^")) {
+        // Handle alias-name: npm:real-package-name@^version-range.
+        // the alias-name is what the package manager asssigns, the name in npm is npm:"real-name-that-exists@^version". 
+        // This all gets read as `versionSpec = npm:real-package-name@^version-range`.
+        packageName = versionSpec.slice(0, versionSpec.indexOf("@"));
+        packageName = packageName.replace("npm:", "");
+        versionSpec = versionSpec.slice(versionSpec.indexOf("^"));
+      }
       const json = await this.getPackageJson(
         packageName,
         versionSpec,
