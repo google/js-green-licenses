@@ -276,20 +276,45 @@ export class LicenseChecker extends EventEmitter {
     const spec = `${packageName}@${versionSpec}`;
     if (this.failedPackages.has(spec)) return;
 
+    const parsedArgs = npmPackageArg(`${packageName}@${versionSpec}`);
+    let nameForRegistryLookup = parsedArgs.name;
+    let versionForRegistryLookup = parsedArgs.fetchSpec;
+
+    if (parsedArgs.type === 'alias') {
+      if (parsedArgs.subSpec && parsedArgs.subSpec.name && parsedArgs.subSpec.fetchSpec) {
+        nameForRegistryLookup = parsedArgs.subSpec.name;
+        versionForRegistryLookup = parsedArgs.subSpec.fetchSpec;
+      } else {
+        // Handle cases where subSpec might be missing expected properties
+        this.failedPackages.add(spec);
+        this.emit('error', {
+          err: new Error(`Invalid alias structure for ${spec}`),
+          packageName,
+          versionSpec,
+          parentPackages: parents,
+        });
+        return;
+      }
+    }
+
     // remove tilde/caret to check for an exact version, ^0.5.0-rc.0 becomes 0.5.0-rc.0
-    const version = versionSpec.replace(/^[^~]/, '');
+    // For local packages check, use saveSpec which is more likely to represent the non-range version.
+    const versionForLocalCheck = (parsedArgs.type === 'alias' && parsedArgs.subSpec?.saveSpec ? parsedArgs.subSpec.saveSpec : parsedArgs.saveSpec || versionSpec).replace(/^[~^]/, '');
     // if the dependency is a local package then skip verification at this step. will be checked independently
-    if (this.localPackages.has(`${packageName}@${version}`)) return;
+    if (this.localPackages.has(`${packageName}@${versionForLocalCheck}`)) return;
+    // Also check with the nameForRegistryLookup for local packages, in case the alias target is local.
+    if (nameForRegistryLookup && this.localPackages.has(`${nameForRegistryLookup}@${versionForLocalCheck}`)) return;
+
 
     try {
       const json = await this.getPackageJson(
-        packageName,
-        versionSpec,
+        nameForRegistryLookup!, // nameForRegistryLookup will be non-null here
+        versionForRegistryLookup!, // versionForRegistryLookup will be non-null here
         localDirectory
       );
       await this.checkPackageJson(
         json,
-        packageName,
+        packageName, // Original packageName (alias name if applicable) for reporting
         localDirectory,
         ...parents
       );

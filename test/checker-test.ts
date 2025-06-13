@@ -24,10 +24,14 @@ const {LicenseChecker} = proxyquire<typeof checker>('../src/checker', {
   // fake packge-json
   'package-json': (
     pkg: string,
-    opts?: {version?: string}
-  ): Promise<PackageJson> => {
+    opts?: {version?: string; fullMetadata?: boolean}
+  ): Promise<Partial<PackageJson>> => {
     if (!opts || !opts.version) {
-      throw new Error('package options or version does not exist');
+      throw new Error(
+        `package options or version does not exist for ${pkg}. Options: ${JSON.stringify(
+          opts
+        )}`
+      );
     }
     requestedPackages.push(`${pkg}@${opts.version}`);
     switch (pkg) {
@@ -52,11 +56,42 @@ const {LicenseChecker} = proxyquire<typeof checker>('../src/checker', {
           version: '7.8.9',
           license: 'ALSO-EVIL', // non-green license
         });
+      case 'underlying-dep':
+        return Promise.resolve({
+          name: 'underlying-dep',
+          version: '1.2.3',
+          license: 'BAD-LICENSE', // non-green license
+          dependencies: {
+            'another-dep': '^4.5.6',
+          },
+        });
+      case 'another-dep':
+        return Promise.resolve({
+          name: 'another-dep',
+          version: '4.5.6',
+          license: 'Apache-2.0', // green license
+        });
+      case 'green-underlying-dep':
+        return Promise.resolve({
+          name: 'green-underlying-dep',
+          version: '1.0.0',
+          license: 'MIT', // green license
+        });
       default:
-        throw new Error(`Unexpected package: ${pkg}`);
+        // Allow specific test packages to pass through if not explicitly mocked for dependencies
+        if (pkg === 'test-alias-package' || pkg === 'test-green-alias-package') {
+          return Promise.resolve({
+            name: pkg,
+            version: '1.0.0',
+            license: 'MIT', // green for the test package itself
+            dependencies: {}, // Dependencies will be in the checkPackageJsonContent call
+          });
+        }
+        throw new Error(`Unexpected package: ${pkg}@${opts.version}`);
     }
   },
 });
+
 
 let requestedPackages: string[] = [];
 
@@ -523,5 +558,108 @@ describe(__filename, () => {
         ]);
       }
     );
+  });
+
+  it('should correctly check licenses for packages with npm aliases (non-green)', async () => {
+    requestedPackages = [];
+    const nonGreenEvents: checker.NonGreenLicense[] = [];
+    const checkerInstance = new LicenseChecker();
+    checkerInstance.on('non-green-license', arg => {
+      nonGreenEvents.push(arg);
+    });
+
+    const packageJsonContent = JSON.stringify({
+      name: 'test-alias-package',
+      version: '1.0.0',
+      license: 'MIT', // Green for the main package
+      dependencies: {
+        'aliased-dep': 'npm:underlying-dep@^1.2.3',
+      },
+    });
+
+    await checkerInstance.checkPackageJsonContent(packageJsonContent, null);
+
+    // Verify that packageJson was called for the underlying package
+    assert.deepStrictEqual(requestedPackages, [
+      'underlying-dep@^1.2.3',
+      'another-dep@^4.5.6',
+    ]);
+
+    // Verify that the non-green-license event was emitted for the alias
+    assert.strictEqual(nonGreenEvents.length, 1);
+    const event = nonGreenEvents[0];
+    assert.strictEqual(event.packageName, 'aliased-dep');
+    // The version in the event should be the original spec from the package.json
+    assert.strictEqual(event.version, 'npm:underlying-dep@^1.2.3');
+    assert.strictEqual(event.licenseName, 'BAD-LICENSE');
+    assert.deepStrictEqual(event.parentPackages, [
+      'test-alias-package@1.0.0',
+    ]);
+  });
+
+  it('should correctly check licenses for packages with npm aliases (green)', async () => {
+    requestedPackages = [];
+    const nonGreenEvents: checker.NonGreenLicense[] = [];
+    const checkerInstance = new LicenseChecker();
+    checkerInstance.on('non-green-license', arg => {
+      nonGreenEvents.push(arg);
+    });
+
+    const packageJsonContent = JSON.stringify({
+      name: 'test-green-alias-package',
+      version: '1.0.0',
+      license: 'MIT',
+      dependencies: {
+        'aliased-green-dep': 'npm:green-underlying-dep@^1.0.0',
+      },
+    });
+
+    await checkerInstance.checkPackageJsonContent(packageJsonContent, null);
+
+    assert.deepStrictEqual(requestedPackages, [
+      'green-underlying-dep@^1.0.0',
+    ]);
+    assert.strictEqual(nonGreenEvents.length, 0);
+  });
+
+  it('should respect packageAllowlist for aliased package name', async () => {
+    requestedPackages = [];
+    const nonGreenEvents: checker.NonGreenLicense[] = [];
+
+    // Create a custom config for this test
+    const configJson = JSON.stringify({
+      packageAllowlist: ['aliased-dep-allowlisted'], // Allowlist the alias name
+      greenLicenses: ['MIT'], // Ensure BAD-LICENSE is not green by default
+    });
+
+    const checkerInstance = new LicenseChecker();
+    // Need to manually call init if using a custom config with checkPackageJsonContent
+    // However, checkPackageJsonContent doesn't automatically load local .json config.
+    // For this test, we'll simulate the config being loaded by directly setting it.
+    // @ts-ignore access private member for test
+    checkerInstance.init(JSON.parse(configJson));
+
+
+    const packageJsonContent = JSON.stringify({
+      name: 'test-alias-allowlist-package',
+      version: '1.0.0',
+      license: 'MIT',
+      dependencies: {
+        'aliased-dep-allowlisted': 'npm:underlying-dep@^1.2.3', // underlying-dep has BAD-LICENSE
+      },
+    });
+
+    // Ensure 'underlying-dep' would normally be non-green
+    // The mock for 'underlying-dep' returns 'BAD-LICENSE'
+
+    await checkerInstance.checkPackageJsonContent(packageJsonContent, null);
+
+    // packageJson should still be called for the underlying dependency
+    assert.deepStrictEqual(requestedPackages, [
+      'underlying-dep@^1.2.3',
+      'another-dep@^4.5.6',
+    ]);
+    // No non-green event because 'aliased-dep-allowlisted' is allowlisted
+    assert.strictEqual(nonGreenEvents.length, 0);
   });
 });
